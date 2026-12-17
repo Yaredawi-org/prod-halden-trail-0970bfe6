@@ -1,0 +1,13 @@
+{
+  "product_id": "prod-halden-trail-0970bfe6",
+  "version": "v1",
+  "language": "python",
+  "rationale": "A self-contained Python stdio JSON-RPC v1 server implementing Halden Trail's refund and loan policy enforcement, idempotent mutating service calls, daily overdue loan checks, and policy-driven escalation/approval workflows.",
+  "build_command": null,
+  "run_command": [
+    "/usr/bin/python3",
+    "server.py"
+  ],
+  "protocol": "stdio_jsonrpc_v1",
+  "test_language": "python"
+}
