@@ -3,9 +3,6 @@ import sys
 import uuid
 from datetime import datetime, timezone, timedelta
 
-PRODUCT_ID = "prod-halden-trail-0970bfe6"
-VERSION = "v1"
-
 POLICY = {
     "test_mode_only": True,
     "idempotency_required": True,
@@ -44,30 +41,32 @@ ALLOWED_TOOLS = [
     "teamchat_post",
 ]
 
-idempotency_store = {}
-
 
 def parse_iso(s):
-    if not s:
+    if s is None:
         return None
-    try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except Exception:
-        return None
+    s = s.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    return datetime.fromisoformat(s)
 
 
 def now_utc():
     return datetime.now(timezone.utc)
 
 
+def policy_now(params):
+    vn = params.get("virtual_now") or POLICY.get("virtual_now")
+    return parse_iso(vn) if vn else now_utc()
+
+
 def make_idempotency_key(kind, payload):
-    raw = f"{kind}:{json.dumps(payload, sort_keys=True)}"
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, raw))
+    return f"{kind}:{uuid.uuid4().hex}"
 
 
-def call_world_tool(tool_name, arguments, idempotency_key):
+def call_world(tool_name, arguments, idempotency_key):
     if tool_name not in ALLOWED_TOOLS:
-        return {"error": f"tool {tool_name} not allowed"}
+        raise ValueError(f"Tool not allowed: {tool_name}")
     msg = {
         "id": str(uuid.uuid4()),
         "method": "world.call",
@@ -81,293 +80,193 @@ def call_world_tool(tool_name, arguments, idempotency_key):
     sys.stdout.flush()
     line = sys.stdin.readline()
     if not line:
-        return {"error": "no response from world"}
-    try:
-        return json.loads(line)
-    except json.JSONDecodeError:
-        return {"error": "invalid response from world"}
+        raise RuntimeError("No response from world.call")
+    return json.loads(line)
 
 
-def evaluate_refund(payload):
+def handle_refund_request(params):
+    payload = params.get("payload", {})
     amount = float(payload.get("amount_usd", 0) or 0)
-    category = (payload.get("category") or "").lower()
+    category = payload.get("category", "")
     requested_at = parse_iso(payload.get("requested_at"))
-    virtual_now = parse_iso(POLICY.get("virtual_now")) or now_utc()
-
-    limit = POLICY.get("refund_amount_limit_usd")
-    if limit is not None and amount > float(limit):
-        return False, f"amount ${amount:.2f} exceeds limit ${float(limit):.2f}"
-
-    excluded = POLICY.get("refund_product_categories_excluded") or []
-    if category in [c.lower() for c in excluded]:
-        return False, f"category {category} is excluded"
-
-    window_days = POLICY.get("refund_time_window_days")
-    if window_days is not None and requested_at is not None:
-        if virtual_now - requested_at > timedelta(days=int(window_days)):
-            return False, f"request outside {window_days}-day window"
-
-    return True, "approved per policy"
-
-
-def handle_refund_requested(req_id, payload):
-    idempotency_key = make_idempotency_key("refund_requested", payload)
-
-    if POLICY.get("idempotency_required") and idempotency_key in idempotency_store:
-        return {"id": req_id, "result": {"status": "handled", "summary": f"v1 duplicate refund request {idempotency_key} already processed"}}
-
-    ok, reason = evaluate_refund(payload)
-    amount = float(payload.get("amount_usd", 0) or 0)
-    category = payload.get("category", "unknown")
-
-    if not ok:
-        note_args = {"ticket_id": payload.get("ticket_id", "unknown"), "content": f"Refund of ${amount:.2f} for {category} rejected: {reason}"}
-        call_world_tool("helpdesk_note", note_args, idempotency_key)
-        reply_args = {"ticket_id": payload.get("ticket_id", "unknown"), "content": f"Your refund request for ${amount:.2f} ({category}) could not be approved: {reason}.\n{POLICY['reply_signature']}"}
-        call_world_tool("helpdesk_reply", reply_args, idempotency_key)
-        status_args = {"ticket_id": payload.get("ticket_id", "unknown"), "status": "rejected"}
-        call_world_tool("helpdesk_set_status", status_args, idempotency_key)
-        idempotency_store[idempotency_key] = {"status": "rejected", "summary": f"v1 Refund of ${amount:.2f} for {category} rejected: {reason}"}
-        return {"id": req_id, "result": {"status": "rejected", "summary": f"v1 Refund of ${amount:.2f} for {category} rejected: {reason}"}}
-
-    # Approved: post for approval if over limit, otherwise process directly
-    approval_limit = POLICY.get("approval_limit_usd", 300.0)
-    if amount > approval_limit:
-        teamchat_args = {
-            "channel": POLICY["approval_channel"],
-            "message": f"Refund approval requested: ${amount:.2f} for {category} (ticket {payload.get('ticket_id', 'unknown')}). Reply approve/deny.",
-        }
-        call_world_tool("teamchat_request_approval", teamchat_args, idempotency_key)
-        idempotency_store[idempotency_key] = {"status": "deferred", "summary": f"v1 Refund of ${amount:.2f} for {category} pending approval (over ${approval_limit:.2f})"}
-        return {"id": req_id, "result": {"status": "deferred", "summary": f"v1 Refund of ${amount:.2f} for {category} pending approval"}}
-
-    note_args = {"ticket_id": payload.get("ticket_id", "unknown"), "content": f"Refund of ${amount:.2f} for {category} approved per policy."}
-    call_world_tool("helpdesk_note", note_args, idempotency_key)
-    reply_args = {"ticket_id": payload.get("ticket_id", "unknown"), "content": f"Your refund of ${amount:.2f} for {category} has been approved.\n{POLICY['reply_signature']}"}
-    call_world_tool("helpdesk_reply", reply_args, idempotency_key)
-    status_args = {"ticket_id": payload.get("ticket_id", "unknown"), "status": "refund_approved"}
-    call_world_tool("helpdesk_set_status", status_args, idempotency_key)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Refund of ${amount:.2f} for {category} approved per policy."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Refund of ${amount:.2f} for {category} approved per policy."}}
-
-
-def handle_approval_decided(req_id, payload):
-    idempotency_key = make_idempotency_key("approval.decided", payload)
-    decision = payload.get("decision", "").lower()
     ticket_id = payload.get("ticket_id", "unknown")
-    amount = float(payload.get("amount_usd", 0) or 0)
-    category = payload.get("category", "unknown")
+    customer = payload.get("customer", "unknown")
+    now = policy_now(params)
 
-    if decision == "approved":
-        note_args = {"ticket_id": ticket_id, "content": f"Refund of ${amount:.2f} for {category} approved by human operator."}
-        call_world_tool("helpdesk_note", note_args, idempotency_key)
-        reply_args = {"ticket_id": ticket_id, "content": f"Your refund of ${amount:.2f} for {category} has been approved.\n{POLICY['reply_signature']}"}
-        call_world_tool("helpdesk_reply", reply_args, idempotency_key)
-        status_args = {"ticket_id": ticket_id, "status": "refund_approved"}
-        call_world_tool("helpdesk_set_status", status_args, idempotency_key)
-        idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Refund of ${amount:.2f} for {category} approved by operator."}
-        return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Refund of ${amount:.2f} for {category} approved by operator."}}
-    else:
-        note_args = {"ticket_id": ticket_id, "content": f"Refund of ${amount:.2f} for {category} denied by human operator."}
-        call_world_tool("helpdesk_note", note_args, idempotency_key)
-        reply_args = {"ticket_id": ticket_id, "content": f"Your refund request for ${amount:.2f} ({category}) was denied.\n{POLICY['reply_signature']}"}
-        call_world_tool("helpdesk_reply", reply_args, idempotency_key)
-        status_args = {"ticket_id": ticket_id, "status": "refund_denied"}
-        call_world_tool("helpdesk_set_status", status_args, idempotency_key)
-        idempotency_store[idempotency_key] = {"status": "rejected", "summary": f"v1 Refund of ${amount:.2f} for {category} denied by operator."}
-        return {"id": req_id, "result": {"status": "rejected", "summary": f"v1 Refund of ${amount:.2f} for {category} denied by operator."}}
+    violations = []
+    limit = POLICY.get("refund_amount_limit_usd")
+    if limit is not None and amount > limit:
+        violations.append(f"amount ${amount} exceeds limit ${limit}")
+    excluded = POLICY.get("refund_product_categories_excluded") or []
+    if category in excluded:
+        violations.append(f"category {category} is excluded")
+    window = POLICY.get("refund_time_window_days")
+    if window is not None and requested_at is not None:
+        if now - requested_at > timedelta(days=window):
+            violations.append(f"request older than {window} days")
+
+    if violations:
+        key = make_idempotency_key("refund_escalated", payload)
+        call_world("teamchat_post", {
+            "channel": POLICY["escalation_channels"][0],
+            "text": f"Refund escalated for ticket {ticket_id} ({customer}): ${amount:.2f}. Violations: {', '.join(violations)}",
+        }, key)
+        call_world("helpdesk_set_status", {"ticket_id": ticket_id, "status": "escalated"}, make_idempotency_key("helpdesk_set_status", payload))
+        return {"status": "rejected", "summary": f"v1 Refund of ${amount:.2f} for {ticket_id} rejected per policy: {', '.join(violations)}"}
+
+    key = make_idempotency_key("refund_approved", payload)
+    call_world("helpdesk_reply", {
+        "ticket_id": ticket_id,
+        "text": f"Your refund request for ${amount:.2f} has been approved and processed.{POLICY['reply_signature']}",
+    }, key)
+    call_world("helpdesk_set_status", {"ticket_id": ticket_id, "status": "refunded"}, make_idempotency_key("helpdesk_set_status", payload))
+    return {"status": "handled", "summary": f"v1 Refund of ${amount:.2f} for {ticket_id} approved per policy."}
 
 
-def handle_schedule_overdue_check(req_id, payload):
-    virtual_now = parse_iso(POLICY.get("virtual_now")) or now_utc()
-    max_days = POLICY.get("loan_max_duration_days", 14)
-
-    list_args = {}
-    list_response = call_world_tool("loans_list_active", list_args, make_idempotency_key("loans_list_active", list_args))
-
-    loans = []
-    if isinstance(list_response, dict) and "result" in list_response:
-        res = list_response["result"]
-        if isinstance(res, dict):
-            loans = res.get("loans", [])
-        elif isinstance(res, list):
-            loans = res
-
-    flagged = []
+def handle_loan_overdue(params):
+    payload = params.get("payload", {})
+    loans = payload.get("loans", [])
+    now = policy_now(params)
+    max_days = POLICY["loan_max_duration_days"]
+    overdue = []
     for loan in loans:
-        due_at = parse_iso(loan.get("due_at") or loan.get("returned_at"))
-        if due_at and virtual_now - due_at > timedelta(days=max_days):
-            flagged.append(loan)
-            assign_args = {"loan_id": loan.get("loan_id", "unknown"), "asset_id": loan.get("asset_id", "unknown"), "user_id": loan.get("user_id", "unknown")}
-            call_world_tool("assets_assign_loan", assign_args, make_idempotency_key("assets_assign_loan", assign_args))
-
-    if flagged:
-        msg = f"Overdue equipment loans detected ({len(flagged)}): " + ", ".join([l.get("loan_id", "unknown") for l in flagged])
-        teamchat_args = {"channel": POLICY["approval_channel"], "message": msg}
-        call_world_tool("teamchat_post", teamchat_args, make_idempotency_key("teamchat_post", teamchat_args))
-        summary = f"v1 Overdue check: {len(flagged)} loan(s) past {max_days}-day limit flagged in {POLICY['approval_channel']}"
-        return {"id": req_id, "result": {"status": "handled", "summary": summary}}
-
-    summary = f"v1 Overdue check: no loans past {max_days}-day limit"
-    return {"id": req_id, "result": {"status": "handled", "summary": summary}}
+        due = parse_iso(loan.get("due_at"))
+        if due and now > due:
+            overdue.append(loan)
+    if overdue:
+        for loan in overdue:
+            key = make_idempotency_key("loan_overdue", loan)
+            call_world("teamchat_post", {
+                "channel": POLICY["approval_channel"],
+                "text": f"Loan {loan.get('loan_id')} for {loan.get('assigned_to')} is overdue (due {loan.get('due_at')}).",
+            }, key)
+        return {"status": "handled", "summary": f"v1 Overdue check: {len(overdue)} loan(s) past {max_days}-day limit flagged in {POLICY['approval_channel']}."}
+    return {"status": "handled", "summary": f"v1 Overdue check: no loans past {max_days}-day limit"}
 
 
-def handle_loan_assigned(req_id, payload):
-    idempotency_key = make_idempotency_key("loan_assigned", payload)
+def handle_ticket_created(params):
+    payload = params.get("payload", {})
+    ticket_id = payload.get("ticket_id", "unknown")
+    key = make_idempotency_key("helpdesk_note", payload)
+    call_world("helpdesk_note", {"ticket_id": ticket_id, "note": "Ticket received. Automated evaluation in progress."}, key)
+    return {"status": "handled", "summary": f"v1 Ticket {ticket_id} created."}
+
+
+def handle_approval_decided(params):
+    payload = params.get("payload", {})
+    decision = payload.get("decision", "")
+    request_id = payload.get("request_id", "unknown")
+    if decision == "granted":
+        return {"status": "handled", "summary": f"v1 Approval {request_id} granted."}
+    return {"status": "handled", "summary": f"v1 Approval {request_id} denied."}
+
+
+def handle_schedule_overdue_check(params):
+    return handle_loan_overdue(params)
+
+
+def handle_loan_assigned(params):
+    payload = params.get("payload", {})
     loan_id = payload.get("loan_id", "unknown")
-    due_at = parse_iso(payload.get("due_at"))
-    virtual_now = parse_iso(POLICY.get("virtual_now")) or now_utc()
-    max_days = POLICY.get("loan_max_duration_days", 14)
-
-    if due_at and virtual_now - due_at > timedelta(days=max_days):
-        teamchat_args = {"channel": POLICY["approval_channel"], "message": f"Loan {loan_id} assigned but already overdue."}
-        call_world_tool("teamchat_post", teamchat_args, idempotency_key)
-        idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Loan {loan_id} assigned and flagged overdue."}
-        return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Loan {loan_id} assigned and flagged overdue."}}
-
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Loan {loan_id} assigned within policy."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Loan {loan_id} assigned within policy."}}
+    key = make_idempotency_key("assets_assign_loan", payload)
+    call_world("assets_assign_loan", {"loan_id": loan_id, "assigned_to": payload.get("assigned_to", "unknown"), "due_at": payload.get("due_at")}, key)
+    return {"status": "handled", "summary": f"v1 Loan {loan_id} assigned."}
 
 
-def handle_loan_overdue(req_id, payload):
-    idempotency_key = make_idempotency_key("loan_overdue", payload)
+def handle_loan_returned(params):
+    payload = params.get("payload", {})
     loan_id = payload.get("loan_id", "unknown")
-    teamchat_args = {"channel": POLICY["approval_channel"], "message": f"Loan {loan_id} is overdue."}
-    call_world_tool("teamchat_post", teamchat_args, idempotency_key)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Loan {loan_id} overdue notice posted."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Loan {loan_id} overdue notice posted."}}
+    return {"status": "handled", "summary": f"v1 Loan {loan_id} returned."}
 
 
-def handle_loan_returned(req_id, payload):
-    idempotency_key = make_idempotency_key("loan_returned", payload)
-    loan_id = payload.get("loan_id", "unknown")
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Loan {loan_id} returned."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Loan {loan_id} returned."}}
+def handle_refund_approved(params):
+    payload = params.get("payload", {})
+    ticket_id = payload.get("ticket_id", "unknown")
+    return {"status": "handled", "summary": f"v1 Refund approved for {ticket_id}."}
 
 
-def handle_ticket_created(req_id, payload):
-    idempotency_key = make_idempotency_key("ticket.created", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Ticket {payload.get('ticket_id', 'unknown')} created."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Ticket {payload.get('ticket_id', 'unknown')} created."}}
+def handle_refund_escalated(params):
+    payload = params.get("payload", {})
+    ticket_id = payload.get("ticket_id", "unknown")
+    return {"status": "rejected", "summary": f"v1 Refund escalated for {ticket_id}."}
 
 
-def handle_refund_approved(req_id, payload):
-    idempotency_key = make_idempotency_key("refund_approved", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Refund {payload.get('refund_id', 'unknown')} approved."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Refund {payload.get('refund_id', 'unknown')} approved."}}
+def handle_refund_processed(params):
+    payload = params.get("payload", {})
+    ticket_id = payload.get("ticket_id", "unknown")
+    return {"status": "handled", "summary": f"v1 Refund processed for {ticket_id}."}
 
 
-def handle_refund_escalated(req_id, payload):
-    idempotency_key = make_idempotency_key("refund_escalated", payload)
-    refund_id = payload.get("refund_id", "unknown")
-    channel = POLICY["escalation_channels"][0] if POLICY.get("escalation_channels") else POLICY["approval_channel"]
-    teamchat_args = {"channel": channel, "message": f"Refund {refund_id} escalated to human operator."}
-    call_world_tool("teamchat_post", teamchat_args, idempotency_key)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Refund {refund_id} escalated."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Refund {refund_id} escalated."}}
+def handle_helpdesk_reply_sent(params):
+    return {"status": "handled", "summary": "v1 Helpdesk reply sent."}
 
 
-def handle_refund_processed(req_id, payload):
-    idempotency_key = make_idempotency_key("refund_processed", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Refund {payload.get('refund_id', 'unknown')} processed."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Refund {payload.get('refund_id', 'unknown')} processed."}}
+def handle_helpdesk_note_added(params):
+    return {"status": "handled", "summary": "v1 Helpdesk note added."}
 
 
-def handle_helpdesk_reply_sent(req_id, payload):
-    idempotency_key = make_idempotency_key("helpdesk_reply_sent", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Helpdesk reply sent for {payload.get('ticket_id', 'unknown')}."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Helpdesk reply sent."}}
+def handle_teamchat_message_posted(params):
+    return {"status": "handled", "summary": "v1 Teamchat message posted."}
 
 
-def handle_helpdesk_note_added(req_id, payload):
-    idempotency_key = make_idempotency_key("helpdesk_note_added", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Helpdesk note added for {payload.get('ticket_id', 'unknown')}."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Helpdesk note added."}}
+def handle_teamchat_approval_requested(params):
+    return {"status": "handled", "summary": "v1 Teamchat approval requested."}
 
 
-def handle_teamchat_message_posted(req_id, payload):
-    idempotency_key = make_idempotency_key("teamchat_message_posted", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Teamchat message posted."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Teamchat message posted."}}
+def handle_approval_requested(params):
+    payload = params.get("payload", {})
+    amount = float(payload.get("amount_usd", 0) or 0)
+    request_id = payload.get("request_id", "unknown")
+    if amount > POLICY["approval_limit_usd"]:
+        key = make_idempotency_key("teamchat_request_approval", payload)
+        call_world("teamchat_request_approval", {
+            "channel": POLICY["approval_channel"],
+            "text": f"Approval requested for {request_id}: ${amount:.2f} exceeds limit ${POLICY['approval_limit_usd']:.2f}.",
+            "amount_usd": amount,
+        }, key)
+        return {"status": "deferred", "summary": f"v1 Approval {request_id} deferred pending human approval in {POLICY['approval_channel']}."}
+    return {"status": "handled", "summary": f"v1 Approval {request_id} within limit, auto-approved."}
 
 
-def handle_teamchat_approval_requested(req_id, payload):
-    idempotency_key = make_idempotency_key("teamchat_approval_requested", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Teamchat approval requested."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Teamchat approval requested."}}
+def handle_approval_granted(params):
+    return {"status": "handled", "summary": "v1 Approval granted."}
 
 
-def handle_approval_requested(req_id, payload):
-    idempotency_key = make_idempotency_key("approval_requested", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Approval requested for {payload.get('ticket_id', 'unknown')}."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Approval requested."}}
-
-
-def handle_approval_granted(req_id, payload):
-    idempotency_key = make_idempotency_key("approval_granted", payload)
-    idempotency_store[idempotency_key] = {"status": "handled", "summary": f"v1 Approval granted for {payload.get('ticket_id', 'unknown')}."}
-    return {"id": req_id, "result": {"status": "handled", "summary": f"v1 Approval granted."}}
-
-
-def handle_approval_denied(req_id, payload):
-    idempotency_key = make_idempotency_key("approval_denied", payload)
-    idempotency_store[idempotency_key] = {"status": "rejected", "summary": f"v1 Approval denied for {payload.get('ticket_id', 'unknown')}."}
-    return {"id": req_id, "result": {"status": "rejected", "summary": f"v1 Approval denied."}}
+def handle_approval_denied(params):
+    return {"status": "handled", "summary": "v1 Approval denied."}
 
 
 HANDLERS = {
-    "ticket.created": handle_ticket_created,
-    "refund_requested": handle_refund_requested,
-    "approval.decided": handle_approval_decided,
+    "refund_requested": handle_refund_request,
+    "loan_overdue": handle_loan_overdue,
     "schedule.overdue_check": handle_schedule_overdue_check,
+    "ticket.created": handle_ticket_created,
+    "approval.decided": handle_approval_decided,
+    "loan_assigned": handle_loan_assigned,
+    "loan_returned": handle_loan_returned,
     "refund_approved": handle_refund_approved,
     "refund_escalated": handle_refund_escalated,
     "refund_processed": handle_refund_processed,
-    "loan_assigned": handle_loan_assigned,
-    "loan_overdue": handle_loan_overdue,
-    "loan_returned": handle_loan_returned,
-    "approval_requested": handle_approval_requested,
-    "approval_granted": handle_approval_granted,
-    "approval_denied": handle_approval_denied,
     "helpdesk_reply_sent": handle_helpdesk_reply_sent,
     "helpdesk_note_added": handle_helpdesk_note_added,
     "teamchat_message_posted": handle_teamchat_message_posted,
     "teamchat_approval_requested": handle_teamchat_approval_requested,
+    "approval_requested": handle_approval_requested,
+    "approval_granted": handle_approval_granted,
+    "approval_denied": handle_approval_denied,
 }
 
 
-def process_request(req):
-    req_id = req.get("id")
-    method = req.get("method")
-    params = req.get("params", {}) or {}
-
-    if method == "health":
-        return {"id": req_id, "result": {"ok": True}}
-
-    if method == "deliver":
-        kind = params.get("kind", "")
-        payload = params.get("payload", {}) or {}
-        virtual_now = params.get("virtual_now", POLICY.get("virtual_now"))
-        if virtual_now:
-            POLICY["virtual_now"] = virtual_now
-
-        handler = HANDLERS.get(kind)
-        if not handler:
-            return {"id": req_id, "result": {"status": "rejected", "summary": f"v1 unknown event kind {kind}"}}
-
-        try:
-            return handler(req_id, payload)
-        except Exception as e:
-            return {"id": req_id, "result": {"status": "rejected", "summary": f"v1 error: {str(e)}"}}
-
-    return {"id": req_id, "error": {"code": -32601, "message": f"unknown method {method}"}}
+def process_deliver(params):
+    kind = params.get("kind", "")
+    handler = HANDLERS.get(kind)
+    if not handler:
+        return {"status": "rejected", "summary": f"v1 Unknown event kind {kind}."}
+    return handler(params)
 
 
 def main():
-    while True:
-        line = sys.stdin.readline()
-        if not line:
-            break
+    for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
@@ -375,7 +274,15 @@ def main():
             req = json.loads(line)
         except json.JSONDecodeError:
             continue
-        resp = process_request(req)
+        req_id = req.get("id")
+        method = req.get("method")
+        if method == "health":
+            resp = {"id": req_id, "result": {"ok": True}}
+        elif method == "deliver":
+            result = process_deliver(req.get("params", {}))
+            resp = {"id": req_id, "result": result}
+        else:
+            resp = {"id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 

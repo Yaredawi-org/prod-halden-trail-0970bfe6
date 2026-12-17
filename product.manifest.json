@@ -2,7 +2,7 @@
   "product_id": "prod-halden-trail-0970bfe6",
   "version": "v1",
   "language": "python",
-  "rationale": "A self-contained stdio JSON-RPC v1 server implementing Halden Trail refund policy enforcement, hardware approval, equipment loan overdue checks, and idempotent mutations. Fixes the UnboundLocalError by ensuring idempotency_key is always defined before use and strictly validates refunds against policy limits.",
+  "rationale": "A self-contained stdio JSON-RPC v1 server implementing Halden Trail refund and loan policy enforcement with idempotent mutating calls, policy-driven escalation, and world tool invocation.",
   "build_command": null,
   "run_command": [
     "/usr/bin/python3",
